@@ -632,13 +632,10 @@ void Domain::scheduleWriteAccounts() {
 }
 
 int Domain::maxAccounts() const {
-	const auto premiumCount = ranges::count_if(accounts(), [](
-			const Main::Domain::AccountWithIndex &d) {
-		return d.account->sessionExists()
-			&& (d.account->session().premium()
-				|| d.account->session().isTestMode());
-	});
-	return std::min(int(premiumCount) + kMaxAccounts, kPremiumMaxAccounts);
+	// All available local account slots can be used without Premium. The
+	// storage reader and account-slot cleanup still bound this to six; lifting
+	// that bound also requires a compatible storage and reset migration.
+	return kPremiumMaxAccounts;
 }
 
 rpl::producer<int> Domain::maxAccountsChanges() const {
