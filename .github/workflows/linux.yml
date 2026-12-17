@@ -2,6 +2,8 @@ name: Linux.
 
 on:
   push:
+    tags:
+      - 'v*'
     # Pushes to the canary or private-ci branches run their own workflows.
     branches-ignore:
       - public-canary
@@ -51,6 +53,8 @@ jobs:
 
   linux:
     name: Rocky Linux 8
+    permissions:
+      contents: read
     runs-on: ${{ (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/nightly') && 'depot-ubuntu-latest-16' || 'ubuntu-latest' }}
 
     strategy:
@@ -131,7 +135,28 @@ jobs:
           key: ${{ runner.OS }}-tdesktop-${{ matrix.defines || 'null' }}-${{ github.run_id }}
           restore-keys: ${{ runner.OS }}-tdesktop-${{ matrix.defines || 'null' }}-
 
+      # Release builds need application credentials from the repository's
+      # Actions secrets; never publish the test-credential Debug CI build.
+      - name: Select build configuration.
+        if: env.ONLY_CACHE == 'false'
+        env:
+          API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            if [[ -z "$API_ID" || -z "$API_HASH" ]]; then
+              echo "::error::Release builds require TDESKTOP_API_ID and TDESKTOP_API_HASH Actions secrets."
+              exit 1
+            fi
+            echo "BUILD_CONFIG=Release" >> "$GITHUB_ENV"
+          else
+            echo "BUILD_CONFIG=Debug" >> "$GITHUB_ENV"
+          fi
+
       - name: Telegram Desktop build.
+        env:
+          API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
         if: env.ONLY_CACHE == 'false'
         run: |
           DEFINE=""
@@ -144,20 +169,32 @@ jobs:
           fi
 
           ccache -z
+          if [ "$BUILD_CONFIG" = Release ]; then
+            BUILD_ARGS=(
+              -D CMAKE_CONFIGURATION_TYPES=Release
+              -D TDESKTOP_API_TEST=OFF
+              -D "TDESKTOP_API_ID=$API_ID"
+              -D "TDESKTOP_API_HASH=$API_HASH"
+            )
+          else
+            BUILD_ARGS=(
+              -D CMAKE_CONFIGURATION_TYPES=Debug
+              -D CMAKE_C_FLAGS_DEBUG="-O0 -fpch-preprocess"
+              -D CMAKE_CXX_FLAGS_DEBUG="-O0 -fpch-preprocess"
+              -D TDESKTOP_API_TEST=ON
+            )
+          fi
 
           docker run --rm \
           -u $(id -u) \
           -v $PWD:/usr/src/tdesktop \
           -v ${{ env.CCACHE_DIR }}:/var/cache/ccache \
-          -e CONFIG=Debug \
+          -e CONFIG="$BUILD_CONFIG" \
           -e CCACHE_SLOPPINESS=pch_defines,time_macros \
           $IMAGE_TAG \
           env -u CCACHE_DISABLE /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
-          -D CMAKE_CONFIGURATION_TYPES=Debug \
-          -D CMAKE_C_FLAGS_DEBUG="-O0 -fpch-preprocess" \
-          -D CMAKE_CXX_FLAGS_DEBUG="-O0 -fpch-preprocess" \
+          "${BUILD_ARGS[@]}" \
           -D CMAKE_COMPILE_WARNING_AS_ERROR=ON \
-          -D TDESKTOP_API_TEST=ON \
           -D DESKTOP_APP_DISABLE_AUTOUPDATE=OFF \
           -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF \
           $DEFINE
@@ -191,7 +228,7 @@ jobs:
       - name: Check.
         if: env.ONLY_CACHE == 'false'
         run: |
-          filePath="out/Debug/Telegram"
+          filePath="out/$BUILD_CONFIG/Telegram"
           if test -f "$filePath"; then
             echo "Build successfully done! :)"
 
@@ -205,7 +242,7 @@ jobs:
       - name: Move artifact.
         if: env.UPLOAD_ARTIFACT == 'true'
         run: |
-          cd out/Debug
+          cd "out/$BUILD_CONFIG"
           mkdir artifact
           mv {Telegram,Updater} artifact/
       - uses: actions/upload-artifact@v7
@@ -213,5 +250,37 @@ jobs:
         name: Upload artifact.
         with:
           name: ${{ env.ARTIFACT_NAME }}
-          path: out/Debug/artifact/
+          path: out/${{ env.BUILD_CONFIG }}/artifact/
           retention-days: 1
+
+  release:
+    name: Publish Linux release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux build.
+        uses: actions/download-artifact@v7
+        with:
+          name: Telegram
+          path: artifact
+
+      # Artifact uploads do not preserve Unix executable permissions.
+      - name: Package Linux release.
+        run: |
+          chmod +x artifact/Telegram artifact/Updater
+          tar -C artifact -czf telegram-linux-x86_64.tar.gz Telegram Updater
+
+      - name: Publish Linux release.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" telegram-linux-x86_64.tar.gz --clobber
+          else
+            gh release create "$RELEASE_TAG" telegram-linux-x86_64.tar.gz --verify-tag --title "$RELEASE_TAG" --generate-notes
+          fi
